@@ -1206,8 +1206,14 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             const width = obstacle.width;
             const depth = obstacle.depth || 100;
             const variant = obstacle.variant || 'default';
+            // All pits render the same visible depth. We paint past the visible area by a
+            // safe margin so no stray pixel row ever shows the ground colour at the bottom.
+            const visibleDepth = canvas.height - groundY;
+            const drawDepth    = visibleDepth + 40;
 
-            const depthGradient = ctx.createLinearGradient(0, groundY, 0, groundY + depth);
+            // Gradient ends at the visible bottom so the brightest colour lands on screen,
+            // but the fillRect over-draws past it to guarantee no gap at the canvas edge.
+            const depthGradient = ctx.createLinearGradient(0, groundY, 0, groundY + visibleDepth);
             // Muted but distinct — recognisable at a glance without being neon.
             if (variant === 'fire') {
                 depthGradient.addColorStop(0,   '#6a1808');
@@ -1227,17 +1233,17 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 depthGradient.addColorStop(1,   '#000');
             }
             ctx.fillStyle = depthGradient;
-            ctx.fillRect(x, groundY, width, depth);
+            ctx.fillRect(x, groundY, width, drawDepth);
 
             // Deterministic jitter seed so decorative rocks stay stable while the pit scrolls.
             const seed  = Math.floor(width / 7) + 1;
-            const floor = groundY + depth;
+            const floor = groundY + visibleDepth;
 
             // Side wall rocks — vertical columns of rough blocks along the inside walls.
             // Widths are hashed off position so they don't flicker; height is clamped so no
             // rock pokes past the pit floor into the dirt below.
             ctx.fillStyle = '#3a3a3a';
-            const rockRows = Math.floor(depth / 10);
+            const rockRows = Math.floor(visibleDepth / 10);
             for (let i = 0; i < rockRows; i++) {
                 const rockY = groundY + i * 10;
                 const rockH = Math.min(8, floor - rockY);
@@ -1256,7 +1262,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             // Wall crack hairlines — skip any that would start past the pit floor.
             ctx.strokeStyle = '#4a4a4a';
             ctx.lineWidth = 2;
-            const crackRows = Math.min(4, Math.floor((depth - 10) / 25));
+            const crackRows = Math.min(4, Math.floor((visibleDepth - 10) / 25));
             for (let i = 0; i < crackRows; i++) {
                 ctx.beginPath();
                 ctx.moveTo(x + 3, groundY + 10 + i * 25);
@@ -1275,7 +1281,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillStyle = '#6a6a6a';
             ctx.strokeStyle = '#000';
             ctx.lineWidth = 1;
-            const stoneRows = Math.min(6, Math.max(1, Math.floor((depth + 2) / 14)));
+            const stoneRows = Math.min(6, Math.max(1, Math.floor((visibleDepth + 2) / 14)));
             for (let i = 0; i < stoneRows; i++) {
                 ctx.fillRect(x - 3, groundY - 2 + i * 14, 6, 10);
                 ctx.strokeRect(x - 3, groundY - 2 + i * 14, 6, 10);
@@ -1594,6 +1600,38 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             }
         }
 
+        // Draw a row of red hearts for the life counter.
+        // (x, y) = top-left of the row; `size` = heart height; `count` = number of hearts.
+        function drawHearts(x, y, size, count) {
+            const gap = 4;
+            for (let i = 0; i < count; i++) {
+                drawHeart(x + i * (size + gap), y, size);
+            }
+        }
+
+        // Single red pixel-art heart. Classic 7-wide silhouette scaled to `size`.
+        function drawHeart(x, y, size) {
+            // Normalised 7x6 mask — 1 = filled.
+            const mask = [
+                [0,1,1,0,1,1,0],
+                [1,1,1,1,1,1,1],
+                [1,1,1,1,1,1,1],
+                [0,1,1,1,1,1,0],
+                [0,0,1,1,1,0,0],
+                [0,0,0,1,0,0,0],
+            ];
+            const px = Math.max(1, Math.floor(size / mask.length));
+            ctx.fillStyle = '#d02020';
+            for (let r = 0; r < mask.length; r++) {
+                for (let c = 0; c < mask[0].length; c++) {
+                    if (mask[r][c]) ctx.fillRect(x + c * px, y + r * px, px, px);
+                }
+            }
+            // Small white glint on the upper-left bump for a bit of polish.
+            ctx.fillStyle = '#ff8080';
+            ctx.fillRect(x + px, y + px, px, px);
+        }
+
         // Draw DNF logo for the in-game HUD — uses the black-letters variant and falls
         // back to text. (x, y) is the text-baseline anchor; `size` is the logo height.
         function drawDNFLogo(x, y, size) {
@@ -1642,7 +1680,8 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillText(`${metrics.distance} km`, 20, 25);
             ctx.fillText(`${metrics.speed} km/h`, 20, 44);
             ctx.fillText(`${metrics.pace} /km`, 20, 63);
-            ctx.fillText(`Lives: ${lives}`, 20, 82);
+            // Lives — red hearts (14 px, 4 px apart) instead of a number.
+            drawHearts(20, 72, 14, lives);
             // Beers counter removed from display but still tracked in background
 
             // Stroboscope — flashlight-intensity white blasts alternating with dark frames.
