@@ -7,7 +7,7 @@ To play on mobile phone:
 2. Open your phone's file manager or downloads folder
 3. Tap on the file "runner-game.html"
 4. Select "Open with..." and choose your web browser (Chrome, Safari, Firefox, etc.)
-5. The game will open in the browser - tap anywhere to jump!
+5. The game will open in the bra coupleowser - tap anywhere to jump!
 
 Alternative: Send this file to yourself via email and open it from the email app.
 
@@ -140,11 +140,41 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
         };
 
         let introTimer = 0;
-        const INTRO_DURATION = 120; // 2 seconds at 60fps
+        const INTRO_DURATION = 60; // 1 second at 60fps
 
         const logoImage = new Image();
         let logoLoaded = false;
-        logoImage.onload = () => { logoLoaded = true; };
+
+        // HUD logo — same image as the start screen, but with the DNF letters recoloured
+        // from white to black. Falls back to the raw image if the canvas ends up tainted
+        // (e.g. opened via file:// in a browser that blocks getImageData on local files).
+        let hudLogoSource = null;      // Image | HTMLCanvasElement
+        let hudLogoLoaded = false;
+
+        logoImage.onload = () => {
+            logoLoaded = true;
+            try {
+                const c = document.createElement('canvas');
+                c.width  = logoImage.naturalWidth;
+                c.height = logoImage.naturalHeight;
+                const cctx = c.getContext('2d');
+                cctx.drawImage(logoImage, 0, 0);
+                const img = cctx.getImageData(0, 0, c.width, c.height);
+                const d = img.data;
+                for (let i = 0; i < d.length; i += 4) {
+                    // White-ish and mostly opaque → flip to black (keeps red splatter intact).
+                    if (d[i + 3] > 20 && d[i] > 200 && d[i + 1] > 200 && d[i + 2] > 200) {
+                        d[i] = 0; d[i + 1] = 0; d[i + 2] = 0;
+                    }
+                }
+                cctx.putImageData(img, 0, 0);
+                hudLogoSource = c;
+            } catch (_) {
+                // Tainted canvas — fall back to the original image.
+                hudLogoSource = logoImage;
+            }
+            hudLogoLoaded = true;
+        };
         logoImage.src = 'img/logo_3.png';
 
         // Game variables
@@ -164,13 +194,18 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
         let nextCrossSpeedKmH = 10;
         let score = 0;
         let highScore = 0;
-        let lives = 1;
+        let lives = 3;
         let frameCount = 0;
         let damageFlash = 0;
+        let invulnerableFrames = 0;   // 120 = 2 s of i-frames + blink right after taking damage
+        const INVULN_DURATION = 120;
+        let flipScreenFrames = 0;     // 180 = 3 s of upside-down screen after falling into a beer pit
+        const FLIP_DURATION  = 180;
         let runAnimation = 0;
 
         // Running metrics
         let distanceMeters = 0; // Total distance in meters
+        let gameOverConfirm = 0; // Presses on the game-over screen (need 2 to restart)
         let totalBeersCollected = 0;
         let sessionBeersCollected = 0;
         let achievementDisplay = null;
@@ -213,9 +248,56 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             gender: Math.random() > 0.5 ? 'male' : 'female'
         };
 
-        // Ground level
+        // Ground level — baseline for terrain. Rolling hills rise ABOVE this line;
+        // pits drop BELOW it. Terrain Y at any screen x is `groundY - elevation`.
         const groundY = canvas.height - 80;
         player.y = groundY - player.height;
+
+        // Terrain system — gentle rolling hills that scroll with the world.
+        let terrainScroll = 0;
+        const TERRAIN_AMPLITUDE = 18;        // max elevation above baseline (px)
+        const TERRAIN_PIT_FADE  = 50;        // flatten terrain within this many px of any pit edge
+
+        // Big-hill overlay — one tall cosine bump added roughly every kilometre travelled.
+        // Each entry is { worldX, width, height } in terrain-scroll coordinates.
+        let bigHills = [];
+        let nextBigHillKm = 0.1;
+        const BIG_HILL_WIDTH  = 360;   // px span of the bump
+        const BIG_HILL_HEIGHT = 85;    // peak elevation on top of baseline rolling
+
+        // Smooth, always-non-negative hill profile. Near pits we taper to zero
+        // so the pit visual stays anchored at the baseline.
+        function getTerrainElevation(screenX) {
+            const worldX = screenX + terrainScroll;
+            // Two sines summed — base in [-1.5, 1.5], shift to [0, 3], normalise to [0, 1].
+            const raw = Math.sin(worldX * 0.014) + Math.sin(worldX * 0.031 + 1.3) * 0.5 + 1.5;
+            let elevation = (raw / 3) * TERRAIN_AMPLITUDE;
+
+            // Add any big-hill bumps the runner is currently inside of.
+            for (const h of bigHills) {
+                const dx = worldX - h.worldX;
+                if (Math.abs(dx) < h.width / 2) {
+                    elevation += h.height * (1 + Math.cos(dx * Math.PI * 2 / h.width)) / 2;
+                }
+            }
+
+            // Fade the elevation toward zero near any pit so the pit opens onto flat ground.
+            for (const obs of obstacles) {
+                if (obs.type !== OBSTACLE_TYPES.ABYSS) continue;
+                const left = obs.x, right = obs.x + obs.width;
+                if (screenX >= left - TERRAIN_PIT_FADE && screenX <= right + TERRAIN_PIT_FADE) {
+                    const dist = screenX < left ? left - screenX
+                              : screenX > right ? screenX - right
+                              : 0;
+                    elevation *= dist / TERRAIN_PIT_FADE;
+                }
+            }
+            return Math.max(0, elevation);
+        }
+
+        function getGroundY(screenX) {
+            return groundY - getTerrainElevation(screenX);
+        }
 
         // Background elements
         let hills = [];
@@ -257,8 +339,11 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             for (let i = 0; i < 12; i++) {
                 trees.push({
                     x: i * 120 + Math.random() * 60,
-                    height: 30 + Math.random() * 35,  // wider height range for more variety
-                    type: pickTreeType()
+                    height: 60 + Math.random() * 70,  // wider height range for more variety
+                    kind: 'wild',                      // first km is always wild
+                    type: pickTreeType(),
+                    buildingWidth: 24 + Math.floor(Math.random() * 18),
+                    buildingSeed: Math.floor(Math.random() * 1e6)
                 });
             }
 
@@ -275,9 +360,60 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 clouds.push({
                     x: i * 200 + Math.random() * 100,
                     y: 20 + Math.random() * 70,
-                    size: 20 + Math.random() * 30,  // wider size range
+                    size: 40 + Math.random() * 60,  // wider size range
                     type: pickCloudType()
                 });
+            }
+        }
+
+        // Environment alternates between 'wild' (trees) and 'city' (buildings). Each segment
+        // is 200–500 m long; new spawns use the current segment's env, so existing scenery
+        // scrolls off over ~5 s producing a natural fade at each boundary.
+        let currentEnv = 'wild';
+        let envSegmentEnd = 200 + Math.random() * 300;
+
+        function currentEnvironment() { return currentEnv; }
+
+        function updateEnvironment() {
+            if (distanceMeters >= envSegmentEnd) {
+                currentEnv = currentEnv === 'wild' ? 'city' : 'wild';
+                envSegmentEnd += 200 + Math.random() * 300;
+            }
+        }
+
+        // Draw a simple pixel-art building anchored on the terrain surface.
+        function drawBuilding(tree, tgy) {
+            const w = tree.buildingWidth || 28;
+            const h = tree.height;
+            const bx = Math.round(tree.x - w / 2);
+            const by = Math.round(tgy - h);
+
+            // Facade
+            ctx.fillStyle = '#3a3a3a';
+            ctx.fillRect(bx, by, w, h);
+            // Top edge — thin darker cornice
+            ctx.fillStyle = '#2a2a2a';
+            ctx.fillRect(bx, by, w, 2);
+            // Left-edge sunlight
+            ctx.fillStyle = '#5a5a5a';
+            ctx.fillRect(bx, by, 1, h);
+
+            // Window grid (deterministic pattern seeded by buildingSeed)
+            const winW = 3, winH = 4, colGap = 2, rowGap = 4;
+            const marginX = 3, marginTop = 5, marginBot = 2;
+            const cols = Math.max(1, Math.floor((w - marginX * 2 + colGap) / (winW + colGap)));
+            const rows = Math.max(1, Math.floor((h - marginTop - marginBot + rowGap) / (winH + rowGap)));
+            const gridW = cols * (winW + colGap) - colGap;
+            const startX = bx + Math.round((w - gridW) / 2);
+            const startY = by + marginTop;
+            const seed = tree.buildingSeed || 1;
+
+            for (let r = 0; r < rows; r++) {
+                for (let c = 0; c < cols; c++) {
+                    const lit = ((seed + r * 13 + c * 31) % 5) !== 0;
+                    ctx.fillStyle = lit ? '#e8e8a0' : '#1a1a1a';
+                    ctx.fillRect(startX + c * (winW + colGap), startY + r * (winH + rowGap), winW, winH);
+                }
             }
         }
 
@@ -426,10 +562,17 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             { sky:['#202848','#182040','#101838'], cloud:'#303858', cloudHL:'#404878', hillFar:'#101830', hillNear:'#080818', hillShade:'#040410' },
         ];
 
-        function getBgTone() {
+        function getBgToneIndex() {
             const kmh = 8 + (baseGameSpeed - 6) * 0.8;
-            const idx = Math.max(0, Math.min(BG_TONES.length - 1, Math.floor(kmh - 10)));
-            return BG_TONES[idx];
+            return Math.max(0, Math.min(BG_TONES.length - 1, Math.floor(kmh - 10)));
+        }
+        function getBgTone() {
+            return BG_TONES[getBgToneIndex()];
+        }
+        // Dusk begins around tone index 4 (orange sunset) — treat anything darker as "night"
+        // so critters that would be hidden against a dark sky get swapped for brighter ones.
+        function isDarkTone() {
+            return getBgToneIndex() >= 4;
         }
 
         // Draw background
@@ -500,84 +643,120 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             });
 
             trees.forEach(tree => {
+                // Each tree's base sits on the terrain at its current screen x.
+                const tgy = getGroundY(tree.x);
+                if (tree.kind === 'city') {
+                    drawBuilding(tree, tgy);
+                    return;
+                }
                 if (tree.type === 'pine') {
-                    // Original triangular pine
+                    // Fuller triangular pine — wider tiers and an extra bottom tier.
                     ctx.fillStyle = '#2a2a2a';
-                    ctx.fillRect(tree.x + 3, groundY - tree.height, 4, tree.height);
+                    ctx.fillRect(tree.x + 3, tgy - tree.height, 4, tree.height);
                     ctx.fillStyle = '#4a4a4a';
-                    for (let i = 0; i < 3; i++) {
-                        const offset = i * (tree.height / 4);
+                    for (let i = 0; i < 4; i++) {
+                        const offset = i * (tree.height / 5);
                         ctx.beginPath();
-                        ctx.moveTo(tree.x + 5, groundY - tree.height - 8 + offset);
-                        ctx.lineTo(tree.x - 6, groundY - tree.height + 10 + offset);
-                        ctx.lineTo(tree.x + 16, groundY - tree.height + 10 + offset);
+                        ctx.moveTo(tree.x + 5, tgy - tree.height - 10 + offset);
+                        ctx.lineTo(tree.x - 10, tgy - tree.height + 14 + offset);
+                        ctx.lineTo(tree.x + 20, tgy - tree.height + 14 + offset);
                         ctx.closePath();
                         ctx.fill();
                     }
+                    // Darker inner shadow down the spine
+                    ctx.fillStyle = '#2f2f2f';
+                    for (let i = 0; i < 4; i++) {
+                        const offset = i * (tree.height / 5);
+                        ctx.beginPath();
+                        ctx.moveTo(tree.x + 5, tgy - tree.height - 6 + offset);
+                        ctx.lineTo(tree.x + 1, tgy - tree.height + 6 + offset);
+                        ctx.lineTo(tree.x + 9, tgy - tree.height + 6 + offset);
+                        ctx.closePath();
+                        ctx.fill();
+                    }
+                    // Highlight on the sun-side
                     ctx.fillStyle = '#5a5a5a';
                     ctx.beginPath();
-                    ctx.moveTo(tree.x + 5, groundY - tree.height - 8);
-                    ctx.lineTo(tree.x,     groundY - tree.height + 2);
-                    ctx.lineTo(tree.x + 5, groundY - tree.height + 2);
+                    ctx.moveTo(tree.x + 5, tgy - tree.height - 10);
+                    ctx.lineTo(tree.x - 3, tgy - tree.height + 2);
+                    ctx.lineTo(tree.x + 5, tgy - tree.height + 2);
                     ctx.closePath();
                     ctx.fill();
                 } else if (tree.type === 'oak') {
-                    // Round-canopy oak
+                    // Fuller round-canopy oak — wider canopy, more foliage lobes, highlight cap.
                     ctx.fillStyle = '#3a3a3a';
-                    ctx.fillRect(tree.x, groundY - tree.height, 8, tree.height);
+                    ctx.fillRect(tree.x, tgy - tree.height, 8, tree.height);
                     ctx.fillStyle = '#5a5a5a';
                     ctx.beginPath();
-                    ctx.arc(tree.x - 2, groundY - tree.height - 5,  8, 0, Math.PI * 2);
-                    ctx.arc(tree.x + 4, groundY - tree.height - 10, 10, 0, Math.PI * 2);
-                    ctx.arc(tree.x + 10, groundY - tree.height - 5, 8, 0, Math.PI * 2);
+                    ctx.arc(tree.x - 6, tgy - tree.height - 4,  9, 0, Math.PI * 2);
+                    ctx.arc(tree.x - 1, tgy - tree.height - 12, 11, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 4, tgy - tree.height - 16, 12, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 9, tgy - tree.height - 12, 11, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 14, tgy - tree.height - 4, 9,  0, Math.PI * 2);
+                    ctx.arc(tree.x + 4, tgy - tree.height + 2,  10, 0, Math.PI * 2);
                     ctx.fill();
-                    ctx.fillStyle = '#6a6a6a';
+                    // Mid-tone layering so the canopy reads as dense foliage, not one blob.
+                    ctx.fillStyle = '#656565';
                     ctx.beginPath();
-                    ctx.arc(tree.x + 2, groundY - tree.height - 8, 5, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 1, tgy - tree.height - 8, 5, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 8, tgy - tree.height - 10, 5, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 4, tgy - tree.height - 4, 4, 0, Math.PI * 2);
+                    ctx.fill();
+                    // Sun-side highlight
+                    ctx.fillStyle = '#7a7a7a';
+                    ctx.beginPath();
+                    ctx.arc(tree.x + 2, tgy - tree.height - 14, 4, 0, Math.PI * 2);
                     ctx.fill();
                 } else if (tree.type === 'birch') {
-                    // Tall thin birch with light trunk + small canopy
+                    // Fuller birch — same slender trunk, larger clustered canopy.
                     ctx.fillStyle = '#d8d8d8';
-                    ctx.fillRect(tree.x + 3, groundY - tree.height, 3, tree.height);
+                    ctx.fillRect(tree.x + 3, tgy - tree.height, 3, tree.height);
                     // Trunk bark marks
                     ctx.fillStyle = '#4a4a4a';
                     for (let i = 0; i < 4; i++) {
-                        ctx.fillRect(tree.x + 3, groundY - tree.height + 8 + i * 12, 3, 1);
+                        ctx.fillRect(tree.x + 3, tgy - tree.height + 8 + i * 12, 3, 1);
                     }
-                    // Small canopy
-                    ctx.fillStyle = '#6a6a6a';
+                    // Dense canopy — base layer
+                    ctx.fillStyle = '#5a5a5a';
                     ctx.beginPath();
-                    ctx.arc(tree.x + 4, groundY - tree.height - 4, 6, 0, Math.PI * 2);
-                    ctx.arc(tree.x + 8, groundY - tree.height - 2, 5, 0, Math.PI * 2);
-                    ctx.arc(tree.x,     groundY - tree.height - 2, 5, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 4, tgy - tree.height - 6, 9, 0, Math.PI * 2);
+                    ctx.arc(tree.x - 3, tgy - tree.height - 2, 7, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 11, tgy - tree.height - 2, 7, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 4, tgy - tree.height - 12, 7, 0, Math.PI * 2);
+                    ctx.fill();
+                    // Upper highlight
+                    ctx.fillStyle = '#7a7a7a';
+                    ctx.beginPath();
+                    ctx.arc(tree.x + 3, tgy - tree.height - 10, 4, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 8, tgy - tree.height - 6, 3, 0, Math.PI * 2);
                     ctx.fill();
                 } else if (tree.type === 'bush') {
                     // Short round bush (no trunk)
                     const bh = Math.min(tree.height, 22);
                     ctx.fillStyle = '#5a5a5a';
                     ctx.beginPath();
-                    ctx.arc(tree.x,      groundY - bh / 2, bh * 0.55, 0, Math.PI * 2);
-                    ctx.arc(tree.x + 8,  groundY - bh / 2, bh * 0.60, 0, Math.PI * 2);
-                    ctx.arc(tree.x + 16, groundY - bh / 2, bh * 0.55, 0, Math.PI * 2);
+                    ctx.arc(tree.x,      tgy - bh / 2, bh * 0.55, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 8,  tgy - bh / 2, bh * 0.60, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 16, tgy - bh / 2, bh * 0.55, 0, Math.PI * 2);
                     ctx.fill();
                     ctx.fillStyle = '#7a7a7a';
                     ctx.beginPath();
-                    ctx.arc(tree.x + 6, groundY - bh * 0.75, bh * 0.25, 0, Math.PI * 2);
+                    ctx.arc(tree.x + 6, tgy - bh * 0.75, bh * 0.25, 0, Math.PI * 2);
                     ctx.fill();
                 } else if (tree.type === 'dead') {
                     // Bare dead tree — stark silhouette
                     ctx.fillStyle = '#3a3a3a';
-                    ctx.fillRect(tree.x + 4, groundY - tree.height, 3, tree.height);
+                    ctx.fillRect(tree.x + 4, tgy - tree.height, 3, tree.height);
                     // Bare branches
                     ctx.strokeStyle = '#3a3a3a';
                     ctx.lineWidth = 2;
                     ctx.beginPath();
-                    ctx.moveTo(tree.x + 5, groundY - tree.height + 6);
-                    ctx.lineTo(tree.x - 3, groundY - tree.height - 6);
-                    ctx.moveTo(tree.x + 5, groundY - tree.height + 12);
-                    ctx.lineTo(tree.x + 14, groundY - tree.height + 2);
-                    ctx.moveTo(tree.x + 5, groundY - tree.height + 18);
-                    ctx.lineTo(tree.x - 4, groundY - tree.height + 10);
+                    ctx.moveTo(tree.x + 5, tgy - tree.height + 6);
+                    ctx.lineTo(tree.x - 3, tgy - tree.height - 6);
+                    ctx.moveTo(tree.x + 5, tgy - tree.height + 12);
+                    ctx.lineTo(tree.x + 14, tgy - tree.height + 2);
+                    ctx.moveTo(tree.x + 5, tgy - tree.height + 18);
+                    ctx.lineTo(tree.x - 4, tgy - tree.height + 10);
                     ctx.stroke();
                 }
             });
@@ -590,7 +769,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 if (cloud.x + cloud.size * 2 < 0) {
                     cloud.x = canvas.width + 50;
                     cloud.y = 20 + Math.random() * 70;
-                    cloud.size = 20 + Math.random() * 30;
+                    cloud.size = 40 + Math.random() * 60;
                     cloud.type = pickCloudType();
                 }
             });
@@ -615,8 +794,11 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 tree.x -= gameSpeed * 0.65;
                 if (tree.x < -20) {
                     tree.x = canvas.width + 20;
-                    tree.height = 30 + Math.random() * 35;
+                    tree.height = 60 + Math.random() * 70;
+                    tree.kind = currentEnvironment();
                     tree.type = pickTreeType();
+                    tree.buildingWidth = 24 + Math.floor(Math.random() * 18);
+                    tree.buildingSeed = Math.floor(Math.random() * 1e6);
                 }
             });
 
@@ -631,6 +813,11 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
 
         // Draw player
         function drawPlayer() {
+            // Blink during invulnerability — ~8 fps on/off cadence (hide 2 of every 8 frames).
+            if (invulnerableFrames > 0 && Math.floor(invulnerableFrames / 6) % 2 === 1) {
+                return;
+            }
+
             const cx = player.x + 15;
             const y  = player.y;                         // static anchor (no bob)
             const t = runAnimation * 0.3;
@@ -647,18 +834,19 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             const shoeSole = '#fff';
             const red = '#d32020';
 
-            // Ground shadow
+            // Ground shadow — sits on the terrain surface directly under the runner.
             ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
             ctx.beginPath();
-            ctx.ellipse(cx, groundY - 1, 12, 3, 0, 0, Math.PI * 2);
+            ctx.ellipse(cx, getGroundY(cx) - 1, 12, 3, 0, 0, Math.PI * 2);
             ctx.fill();
 
-            // Draw order: back arm → back leg → body → front leg → front arm
+            // Draw order: back arm → back leg → body → front leg → front arm → tray
             drawBackArm();
             drawBackLeg();
             drawBody();
             drawFrontLeg();
             drawFrontArm();
+            drawTray();
 
             // ============ STATIC UPPER BODY ============
             // Layout (y offsets from player.y, total ~40 tall):
@@ -728,49 +916,89 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 ctx.fillRect(cx, y + 27, 1, 2);
             }
 
-            // ============ STATIC RAISED ARMS (long V pose above head) ============
-            // Each arm has 3 upper-arm segments stepping outward + up, then a long
-            // forearm continuing up-and-out, finishing with a hand well above the head.
-            // Shoulder anchors are mirror positions about cx (back=cx-5, front=cx+4),
-            // so the two arms are pixel-perfect mirrors of each other.
+            // ============ ARMS HOLDING A TRAY ABOVE THE HEAD ============
+            // Straight arms reach vertically from the shoulder to above the head,
+            // hands flat under the tray.
             function drawArm(shoulderX, outwardDir) {
                 ctx.fillStyle = skin;
-                // Upper arm — 3 angled 2×2 segments stepping out+up (shoulder → elbow)
-                ctx.fillRect(shoulderX,                  y + 8, 2, 2); // y+8..9
-                ctx.fillRect(shoulderX + outwardDir,     y + 6, 2, 3); // y+6..8
-                ctx.fillRect(shoulderX + outwardDir * 2, y + 3, 2, 4); // y+3..6 (elbow)
-                // Elbow shade at the bend
+                // Straight arm from shoulder up to the wrist
+                ctx.fillRect(shoulderX, y - 7, 2, 16);      // y-7..y+8
+                // Wrist shade — subtle line right below the hand
                 ctx.fillStyle = skinShade;
-                ctx.fillRect(shoulderX + outwardDir * 2, y + 3, 2, 1);
-                // Long forearm — steps one more unit outward, extends well above head
+                ctx.fillRect(shoulderX, y - 7, 2, 1);
+                // Hand supporting the tray from below
                 ctx.fillStyle = skin;
-                ctx.fillRect(shoulderX + outwardDir * 3, y - 2, 2, 6); // y-2..3
-
-                // HAND — "rock goat" / sign of the horns, enlarged so it reads clearly.
-                // Palm (5w × 2h) wider than forearm; two 1w × 4h fingers rise 4px with a
-                // 3-pixel gap between them (index + pinky up, middle/ring folded).
-                // Hand is centered on the forearm so it mirrors cleanly left↔right.
-                const handX = shoulderX + outwardDir * 3 - (outwardDir < 0 ? 2 : 1);
-                // Palm / fist
-                ctx.fillStyle = skin;
-                ctx.fillRect(handX, y - 4, 5, 2);         // palm (y-4..-3)
-                // Knuckle shading (top row of palm)
-                ctx.fillStyle = skinShade;
-                ctx.fillRect(handX, y - 4, 5, 1);
-                // Index finger — outer-left column, 3px tall
-                ctx.fillStyle = skin;
-                ctx.fillRect(handX,     y - 7, 1, 3);     // y-7..-5
-                // Pinky finger — outer-right column, 3px tall
-                ctx.fillRect(handX + 4, y - 7, 1, 3);
-                // Fingertip highlight
-                ctx.fillStyle = skinHL;
-                ctx.fillRect(handX,     y - 7, 1, 1);
-                ctx.fillRect(handX + 4, y - 7, 1, 1);
+                ctx.fillRect(shoulderX, y - 8, 2, 1);
             }
 
-            // Mirror pair about cx: left=cx-5, right=cx+4 → hands at cx-8..cx-7 and cx+7..cx+8
+            // Mirror pair about cx: left=cx-5, right=cx+4
             function drawBackArm()  { drawArm(cx - 5, -1); }
             function drawFrontArm() { drawArm(cx + 4,  1); }
+
+            // ============ SERVING TRAY — Jägermeister bottle + orange slice ============
+            // Tray sits at y-10..y-9 above the head, resting on the hands at y-8.
+            // Items sit on top of the tray with their bases at y-11.
+            function drawTray() {
+                // Tray surface (two-tone metal for a thin 3D edge)
+                ctx.fillStyle = '#c0c0c0';
+                ctx.fillRect(cx - 7, y - 10, 15, 1);
+                ctx.fillStyle = '#6a6a6a';
+                ctx.fillRect(cx - 7, y - 9,  15, 1);
+
+                // ---------- Jägermeister bottle (left side of tray) ----------
+                const glassDark = '#0a2f0a';
+                const glassMid  = '#1a5a1a';
+                const labelOrg  = '#f26a0c';
+
+                // Cap (black)
+                ctx.fillStyle = '#1a1a1a';
+                ctx.fillRect(cx - 4, y - 20, 1, 1);
+                // Neck (dark glass)
+                ctx.fillStyle = glassDark;
+                ctx.fillRect(cx - 4, y - 19, 1, 2);        // y-19..-18
+                // Shoulder taper
+                ctx.fillRect(cx - 5, y - 17, 3, 1);
+                // Body (sits on the tray surface)
+                ctx.fillRect(cx - 5, y - 16, 3, 6);        // y-16..-11
+                // Glass highlight (left edge sheen)
+                ctx.fillStyle = glassMid;
+                ctx.fillRect(cx - 5, y - 16, 1, 5);
+                // Orange label band
+                ctx.fillStyle = labelOrg;
+                ctx.fillRect(cx - 5, y - 14, 3, 2);        // y-14..-13
+                // Stag / mark on the label
+                ctx.fillStyle = '#1a1a1a';
+                ctx.fillRect(cx - 4, y - 14, 1, 1);
+
+                // ---------- Three shot glasses topped with orange slices ----------
+                const glassPale  = '#e0e4ec';   // clear-glass rim
+                const glassShade = '#9a9ea8';   // glass base
+                const liquid     = glassDark;   // dark Jäger-green pour (matches bottle)
+                const peel       = '#f5e4b8';   // slice rind
+                const flesh      = '#ff8a24';   // slice flesh
+
+                // Shot glass helper — 2w × 5h at (gx, y-15..y-11), tiny slice garnish on top.
+                const drawShot = (gx) => {
+                    // Orange slice garnish on the rim (pale rind + flesh)
+                    ctx.fillStyle = peel;
+                    ctx.fillRect(gx,     y - 15, 1, 1);
+                    ctx.fillStyle = flesh;
+                    ctx.fillRect(gx + 1, y - 15, 1, 1);
+                    // Glass rim (light)
+                    ctx.fillStyle = glassPale;
+                    ctx.fillRect(gx,     y - 14, 2, 1);
+                    // Dark Jäger-green liquid
+                    ctx.fillStyle = liquid;
+                    ctx.fillRect(gx,     y - 13, 2, 2);     // y-13..-12
+                    // Glass base (darker)
+                    ctx.fillStyle = glassShade;
+                    ctx.fillRect(gx,     y - 11, 2, 1);
+                };
+
+                drawShot(cx - 1);    // shot 1 — cx-1..cx
+                drawShot(cx + 2);    // shot 2 — cx+2..cx+3
+                drawShot(cx + 5);    // shot 3 — cx+5..cx+6
+            }
 
             // ============ LEG ANIMATION (unchanged from previous version) ============
             // Crab-walk / X-stride: feet cross past the body center line. Driven by `phase`.
@@ -819,7 +1047,8 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
         }
 
         // Draw hedgehog — rounded body dome, curved back with varied triangular spikes,
-        // small head + snout on the right. Hitbox: 31×22 (passed-in x, y is top-left).
+        // small head + snout on the right. Used during daytime scenes.
+        // Hitbox: 31×22 (passed-in x, y is top-left).
         function drawHedgehog(x, y) {
             const bob = Math.sin(frameCount * 0.15) * 0.5;
             const by = y + bob;
@@ -832,13 +1061,10 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             // Ground shadow
             ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
             ctx.beginPath();
-            ctx.ellipse(x + 15, groundY - 1, 12, 3, 0, 0, Math.PI * 2);
+            ctx.ellipse(x + 15, getGroundY(x + 15) - 1, 12, 3, 0, 0, Math.PI * 2);
             ctx.fill();
 
             // === SPIKES (drawn first so the dome tucks over the bases) ===
-            // 12 spikes spread EVENLY across the full back (every 2px from x+3 to x+25),
-            // with mostly uniform height so coverage reads as "quills over the whole back"
-            // instead of clustering in the middle.
             const spikes = [
                 { sx: 3,  baseY: 8, h: 4, lean: -1 },
                 { sx: 5,  baseY: 7, h: 5, lean: -1 },
@@ -867,7 +1093,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 ctx.fillRect(sx + tipOff, sbase - (s.h - 1), 1, 1);
             }
 
-            // === BODY DOME (curved top, flat belly) ===
+            // === BODY DOME ===
             ctx.fillStyle = BODY;
             ctx.fillRect(x + 7,  by + 5,  12, 1);
             ctx.fillRect(x + 5,  by + 6,  16, 1);
@@ -879,23 +1105,17 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillStyle = BODY_DARK;
             ctx.fillRect(x + 6,  by + 18, 14, 1);
 
-            // === HEAD (small, snouty — tucked against body, not tortoise-sized) ===
+            // === HEAD ===
             ctx.fillStyle = FACE;
-            ctx.fillRect(x + 25, by + 12, 4, 4); // small 4×4 head
-            ctx.fillRect(x + 29, by + 13, 2, 2); // short snout
-
-            // Tiny ear
+            ctx.fillRect(x + 25, by + 12, 4, 4);
+            ctx.fillRect(x + 29, by + 13, 2, 2);
             ctx.fillStyle = BODY;
             ctx.fillRect(x + 25, by + 11, 1, 1);
-
-            // Eye
             ctx.fillStyle = '#000';
             ctx.fillRect(x + 27, by + 13, 1, 1);
-
-            // Nose at the snout tip
             ctx.fillRect(x + 30, by + 14, 1, 1);
 
-            // === LEGS (small, alternating step) ===
+            // === LEGS (alternating step) ===
             const lp = Math.sin(frameCount * 0.3);
             const legA = lp > 0 ? 1 : 0;
             const legB = 1 - legA;
@@ -904,35 +1124,140 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillRect(x + 19, by + 19 - legB, 2, 2 + legB);
         }
 
+        // Draw toad — bright green squat body with bulging eyes. Sits still.
+        // Deliberately high-contrast so the obstacle reads clearly at night.
+        // Hitbox: 31×22 (passed-in x, y is top-left).
+        function drawToad(x, y) {
+            const BODY      = '#6ac048';
+            const BODY_DARK = '#44822a';
+            const BODY_HL   = '#9ee068';
+            const BELLY     = '#ece288';
+            const SPOT      = '#3a2a18';
+            const EYE_WHITE = '#f4f4f4';
+            const PUPIL     = '#101010';
+
+            // Ground shadow
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+            ctx.beginPath();
+            ctx.ellipse(x + 15, getGroundY(x + 15) - 1, 13, 3, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            // === BODY DOME (squat, rounded) ===
+            ctx.fillStyle = BODY;
+            ctx.fillRect(x + 7,  y + 6,  17, 1);  // crown
+            ctx.fillRect(x + 5,  y + 7,  21, 1);
+            ctx.fillRect(x + 4,  y + 8,  23, 1);
+            ctx.fillRect(x + 3,  y + 9,  25, 1);
+            ctx.fillRect(x + 2,  y + 10, 27, 7);  // y+10..16 main body
+            ctx.fillRect(x + 3,  y + 17, 25, 1);
+            ctx.fillRect(x + 4,  y + 18, 23, 1);
+
+            // Back-edge shading (underline the dome)
+            ctx.fillStyle = BODY_DARK;
+            ctx.fillRect(x + 4,  y + 18, 23, 1);
+            ctx.fillRect(x + 2,  y + 16, 27, 1);
+
+            // Top sheen
+            ctx.fillStyle = BODY_HL;
+            ctx.fillRect(x + 10, y + 9,  5, 1);
+            ctx.fillRect(x + 9,  y + 10, 7, 1);
+
+            // Brown warty spots scattered on the back
+            ctx.fillStyle = SPOT;
+            ctx.fillRect(x + 8,  y + 13, 2, 2);
+            ctx.fillRect(x + 14, y + 11, 2, 2);
+            ctx.fillRect(x + 20, y + 13, 2, 2);
+            ctx.fillRect(x + 23, y + 10, 1, 1);
+            ctx.fillRect(x + 5,  y + 15, 1, 1);
+            ctx.fillRect(x + 17, y + 15, 1, 1);
+
+            // Belly underside — pale yellow-green
+            ctx.fillStyle = BELLY;
+            ctx.fillRect(x + 7,  y + 19, 18, 2);  // y+19..20
+            ctx.fillStyle = BODY_DARK;
+            ctx.fillRect(x + 7,  y + 19, 18, 1);  // belly separator line
+
+            // Wide toad smile
+            ctx.fillStyle = BODY_DARK;
+            ctx.fillRect(x + 5,  y + 14, 21, 1);
+
+            // === EYES — two tall bulges on top of the head ===
+            ctx.fillStyle = BODY;
+            ctx.fillRect(x + 7,  y + 3, 4, 4);   // left eye bulge
+            ctx.fillRect(x + 20, y + 3, 4, 4);   // right eye bulge
+            // Eye whites
+            ctx.fillStyle = EYE_WHITE;
+            ctx.fillRect(x + 8,  y + 4, 2, 2);
+            ctx.fillRect(x + 21, y + 4, 2, 2);
+            // Pupils (toad slit)
+            ctx.fillStyle = PUPIL;
+            ctx.fillRect(x + 9,  y + 5, 1, 1);
+            ctx.fillRect(x + 22, y + 5, 1, 1);
+
+            // Small front feet peeking out at the belly line
+            ctx.fillStyle = BODY_DARK;
+            ctx.fillRect(x + 6,  y + 20, 3, 1);
+            ctx.fillRect(x + 22, y + 20, 3, 1);
+        }
+
         // Draw abyss
         function drawAbyss(obstacle) {
             const x = obstacle.x;
             const width = obstacle.width;
             const depth = obstacle.depth || 100;
+            const variant = obstacle.variant || 'default';
 
             const depthGradient = ctx.createLinearGradient(0, groundY, 0, groundY + depth);
-            depthGradient.addColorStop(0, '#2a2a2a');
-            depthGradient.addColorStop(0.5, '#1a1a1a');
-            depthGradient.addColorStop(1, '#000');
+            // Muted but distinct — recognisable at a glance without being neon.
+            if (variant === 'fire') {
+                depthGradient.addColorStop(0,   '#6a1808');
+                depthGradient.addColorStop(0.5, '#b84018');
+                depthGradient.addColorStop(1,   '#e89030');
+            } else if (variant === 'sewage') {
+                depthGradient.addColorStop(0,   '#1e4818');
+                depthGradient.addColorStop(0.5, '#388020');
+                depthGradient.addColorStop(1,   '#7ac038');
+            } else if (variant === 'beer') {
+                depthGradient.addColorStop(0,   '#6a4010');
+                depthGradient.addColorStop(0.5, '#c08820');
+                depthGradient.addColorStop(1,   '#e8c848');
+            } else {
+                depthGradient.addColorStop(0,   '#2a2a2a');
+                depthGradient.addColorStop(0.5, '#1a1a1a');
+                depthGradient.addColorStop(1,   '#000');
+            }
             ctx.fillStyle = depthGradient;
             ctx.fillRect(x, groundY, width, depth);
 
+            // Deterministic jitter seed so decorative rocks stay stable while the pit scrolls.
+            const seed  = Math.floor(width / 7) + 1;
+            const floor = groundY + depth;
+
+            // Side wall rocks — vertical columns of rough blocks along the inside walls.
+            // Widths are hashed off position so they don't flicker; height is clamped so no
+            // rock pokes past the pit floor into the dirt below.
             ctx.fillStyle = '#3a3a3a';
-            for (let i = 0; i < depth / 10; i++) {
+            const rockRows = Math.floor(depth / 10);
+            for (let i = 0; i < rockRows; i++) {
                 const rockY = groundY + i * 10;
-                const rockWidth = 8 + Math.random() * 4;
-                ctx.fillRect(x, rockY, rockWidth, 8);
+                const rockH = Math.min(8, floor - rockY);
+                if (rockH <= 0) continue;
+                const rockWidth = 8 + ((seed + i * 17) % 5);
+                ctx.fillRect(x, rockY, rockWidth, rockH);
+            }
+            for (let i = 0; i < rockRows; i++) {
+                const rockY = groundY + i * 10;
+                const rockH = Math.min(8, floor - rockY);
+                if (rockH <= 0) continue;
+                const rockWidth = 8 + ((seed + i * 23 + 7) % 5);
+                ctx.fillRect(x + width - rockWidth, rockY, rockWidth, rockH);
             }
 
-            for (let i = 0; i < depth / 10; i++) {
-                const rockY = groundY + i * 10;
-                const rockWidth = 8 + Math.random() * 4;
-                ctx.fillRect(x + width - rockWidth, rockY, rockWidth, 8);
-            }
-
+            // Wall crack hairlines — skip any that would start past the pit floor.
             ctx.strokeStyle = '#4a4a4a';
             ctx.lineWidth = 2;
-            for (let i = 0; i < 4; i++) {
+            const crackRows = Math.min(4, Math.floor((depth - 10) / 25));
+            for (let i = 0; i < crackRows; i++) {
                 ctx.beginPath();
                 ctx.moveTo(x + 3, groundY + 10 + i * 25);
                 ctx.lineTo(x + 12, groundY + 18 + i * 25);
@@ -946,16 +1271,12 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 ctx.stroke();
             }
 
-            ctx.fillStyle = '#2a2a2a';
-            for (let i = 0; i < 3; i++) {
-                ctx.fillRect(x + 5, groundY + 20 + i * 30, 15, 4);
-                ctx.fillRect(x + width - 20, groundY + 35 + i * 30, 15, 4);
-            }
-
+            // Top-corner stones — clamp the stack height so it doesn't overshoot shallow pits.
             ctx.fillStyle = '#6a6a6a';
             ctx.strokeStyle = '#000';
             ctx.lineWidth = 1;
-            for (let i = 0; i < 6; i++) {
+            const stoneRows = Math.min(6, Math.max(1, Math.floor((depth + 2) / 14)));
+            for (let i = 0; i < stoneRows; i++) {
                 ctx.fillRect(x - 3, groundY - 2 + i * 14, 6, 10);
                 ctx.strokeRect(x - 3, groundY - 2 + i * 14, 6, 10);
 
@@ -965,7 +1286,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
 
             ctx.strokeStyle = '#000';
             ctx.lineWidth = 1;
-            for (let i = 0; i < 6; i++) {
+            for (let i = 0; i < stoneRows; i++) {
                 ctx.beginPath();
                 ctx.moveTo(x - 3, groundY - 2 + i * 14);
                 ctx.lineTo(x + 3, groundY + 8 + i * 14);
@@ -976,100 +1297,165 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 ctx.lineTo(x + width + 3, groundY + 8 + i * 14);
                 ctx.stroke();
             }
+        }
 
-            if (depth > 60) {
-                ctx.fillStyle = '#1a1a1a';
-                for (let i = 0; i < width / 15; i++) {
-                    const rockX = x + i * 15 + 5;
-                    const rockY = groundY + depth - 12;
-                    ctx.beginPath();
-                    ctx.moveTo(rockX, rockY + 8);
-                    ctx.lineTo(rockX + 3, rockY);
-                    ctx.lineTo(rockX + 7, rockY + 2);
-                    ctx.lineTo(rockX + 10, rockY + 8);
-                    ctx.closePath();
-                    ctx.fill();
+        // Small decorative burrow dwellers inside a default pit. Purely cosmetic —
+        // deterministically seeded off the pit width so they don't flicker as the pit scrolls.
+        function drawUndergroundCritters(x, width, depth) {
+            const seed = Math.floor(width / 7) + 1;
+            const count = 2 + (seed % 3);  // 2..4 critters per pit
 
-                    ctx.fillStyle = '#2a2a2a';
-                    ctx.fillRect(rockX + 1, rockY + 2, 2, 3);
+            for (let i = 0; i < count; i++) {
+                const cx = Math.round(x + 10 + ((seed * 13 + i * 29) % Math.max(1, width - 20)));
+                const cy = Math.round(groundY + 24 + ((seed * 7 + i * 41) % Math.max(1, depth - 50)));
+                const kind = (seed + i * 3) % 4;
+
+                if (kind === 0) {
+                    // Pink earthworm — vertical squiggle
+                    ctx.fillStyle = '#c87878';
+                    ctx.fillRect(cx,     cy,     1, 1);
+                    ctx.fillRect(cx + 1, cy + 1, 1, 1);
+                    ctx.fillRect(cx,     cy + 2, 1, 1);
+                    ctx.fillRect(cx + 1, cy + 3, 1, 1);
+                    ctx.fillRect(cx,     cy + 4, 1, 1);
+                } else if (kind === 1) {
+                    // Rat — small gray body with tail + eye
+                    ctx.fillStyle = '#6a5a4a';
+                    ctx.fillRect(cx,     cy,     5, 3);
+                    ctx.fillRect(cx + 4, cy - 1, 2, 2);
+                    ctx.fillStyle = '#4a3a2a';
+                    ctx.fillRect(cx - 2, cy + 1, 2, 1);
                     ctx.fillStyle = '#1a1a1a';
+                    ctx.fillRect(cx + 5, cy,     1, 1);
+                } else if (kind === 2) {
+                    // Beetle — dark round shell with legs
+                    ctx.fillStyle = '#2a1a0a';
+                    ctx.fillRect(cx,     cy,     4, 3);
+                    ctx.fillStyle = '#5a3a1a';
+                    ctx.fillRect(cx,     cy,     4, 1);
+                    ctx.fillStyle = '#1a1a0a';
+                    ctx.fillRect(cx - 1, cy + 1, 1, 1);
+                    ctx.fillRect(cx + 4, cy + 1, 1, 1);
+                    ctx.fillRect(cx - 1, cy + 2, 1, 1);
+                    ctx.fillRect(cx + 4, cy + 2, 1, 1);
+                } else {
+                    // Mole — brown oval with pink snout
+                    ctx.fillStyle = '#5a3a2a';
+                    ctx.fillRect(cx,     cy,     6, 4);
+                    ctx.fillStyle = '#3a2412';
+                    ctx.fillRect(cx,     cy + 3, 6, 1);
+                    ctx.fillStyle = '#d88888';
+                    ctx.fillRect(cx + 6, cy + 1, 1, 2);
+                    ctx.fillStyle = '#1a1a1a';
+                    ctx.fillRect(cx + 5, cy + 1, 1, 1);
                 }
             }
+        }
 
-            // === BOTTLE TRASH piled at the bottom of the pit ===
-            // Deterministic layout (keyed off obstacle width) so bottles don't flicker
-            // as the abyss scrolls. Mix of standing, fallen, and broken bottles + shards.
-            if (depth > 20) {
-                const floorY = groundY + depth;   // bottom pixel of pit
-                const spacing = 9;
-                const bottleCount = Math.max(1, Math.floor((width - 4) / spacing));
-                const seed = Math.floor(width / 7); // stable per obstacle
+        // Flames + glowing pool at the bottom of a fire pit.
+        function drawFirePitContents(x, width, depth) {
+            const floorY = groundY + depth;
 
-                // Palette of glass tints so the pile looks like mixed trash
-                const glassBodies = ['#2a4028', '#3a3a3a', '#4a3828', '#28384a'];
-                const glassHL     = ['#4a6048', '#6a6a6a', '#6a5848', '#485868'];
+            // Molten pool
+            ctx.fillStyle = '#ff9020';
+            ctx.fillRect(x + 2, floorY - 5, width - 4, 5);
+            ctx.fillStyle = '#ffd848';
+            ctx.fillRect(x + 2, floorY - 2, width - 4, 2);
 
-                for (let i = 0; i < bottleCount; i++) {
-                    const bx = x + 2 + i * spacing + ((seed + i) % 3) - 1; // slight jitter
-                    const typeIdx = (i * 3 + seed) % 5;
-                    const palIdx  = (i + seed) % glassBodies.length;
-                    const body = glassBodies[palIdx];
-                    const hl   = glassHL[palIdx];
+            // Flame tongues (flicker with frameCount)
+            const flameCount = Math.max(2, Math.floor(width / 18));
+            for (let i = 0; i < flameCount; i++) {
+                const fx = Math.round(x + 6 + i * ((width - 12) / Math.max(1, flameCount - 1)));
+                const flicker = Math.sin(frameCount * 0.3 + i * 1.7) * 2;
+                const h = 16 + flicker;
 
-                    if (typeIdx === 0) {
-                        // STANDING bottle (4w × 10h)
-                        ctx.fillStyle = body;
-                        ctx.fillRect(bx + 1, floorY - 10, 2, 3);  // neck
-                        ctx.fillRect(bx,     floorY - 7,  4, 7);  // body
-                        ctx.fillStyle = hl;
-                        ctx.fillRect(bx,     floorY - 6, 1, 5);   // left-edge highlight
-                        ctx.fillRect(bx + 1, floorY - 9, 1, 1);   // neck glint
-                    } else if (typeIdx === 1) {
-                        // FALLEN bottle, neck pointing RIGHT (9w × 3h)
-                        ctx.fillStyle = body;
-                        ctx.fillRect(bx,     floorY - 3, 7, 3);   // body
-                        ctx.fillRect(bx + 7, floorY - 2, 2, 1);   // neck
-                        ctx.fillStyle = hl;
-                        ctx.fillRect(bx,     floorY - 3, 7, 1);   // top highlight
-                    } else if (typeIdx === 2) {
-                        // FALLEN bottle, neck pointing LEFT (9w × 3h)
-                        ctx.fillStyle = body;
-                        ctx.fillRect(bx + 2, floorY - 3, 7, 3);
-                        ctx.fillRect(bx,     floorY - 2, 2, 1);
-                        ctx.fillStyle = hl;
-                        ctx.fillRect(bx + 2, floorY - 3, 7, 1);
-                    } else if (typeIdx === 3) {
-                        // BROKEN bottle base (5w × 3h) with jagged top edge
-                        ctx.fillStyle = body;
-                        ctx.fillRect(bx + 1, floorY - 3, 5, 3);
-                        ctx.fillStyle = hl;
-                        ctx.fillRect(bx + 1, floorY - 3, 1, 1);
-                        ctx.fillRect(bx + 3, floorY - 3, 1, 1);
-                        ctx.fillRect(bx + 5, floorY - 3, 1, 1);
-                        // Loose shards next to the base
-                        ctx.fillRect(bx - 1, floorY - 1, 1, 1);
-                        ctx.fillRect(bx + 7, floorY - 1, 1, 1);
-                    } else {
-                        // SHORT standing bottle / jar (3w × 5h)
-                        ctx.fillStyle = body;
-                        ctx.fillRect(bx + 1, floorY - 6, 1, 2);   // short neck
-                        ctx.fillRect(bx,     floorY - 4, 3, 4);   // squat body
-                        ctx.fillStyle = hl;
-                        ctx.fillRect(bx, floorY - 3, 1, 3);
-                    }
-                }
+                // Outer red
+                ctx.fillStyle = '#d02810';
+                ctx.beginPath();
+                ctx.moveTo(fx - 5, floorY - 2);
+                ctx.lineTo(fx,     floorY - h);
+                ctx.lineTo(fx + 5, floorY - 2);
+                ctx.closePath();
+                ctx.fill();
 
-                // Scattered loose shards on top of the pile
-                ctx.fillStyle = '#5a5a5a';
-                for (let i = 0; i < width / 11; i++) {
-                    const sx = x + 5 + i * 11 + ((seed * (i + 1)) % 5);
-                    ctx.fillRect(sx, floorY - 11, 1, 1);
-                    ctx.fillRect(sx + 2, floorY - 10, 1, 1);
-                }
+                // Mid orange
+                ctx.fillStyle = '#ff7020';
+                ctx.beginPath();
+                ctx.moveTo(fx - 3, floorY - 2);
+                ctx.lineTo(fx,     floorY - h + 3);
+                ctx.lineTo(fx + 3, floorY - 2);
+                ctx.closePath();
+                ctx.fill();
+
+                // Inner yellow core
+                ctx.fillStyle = '#ffe858';
+                ctx.fillRect(fx - 1, floorY - h * 0.6, 2, h * 0.5);
             }
 
-            ctx.fillStyle = 'rgba(42, 42, 42, 0.3)';
-            ctx.fillRect(x, groundY, width, 20);
+            // Warm ambient glow near the top of the pit
+            const grd = ctx.createLinearGradient(0, floorY - 40, 0, floorY);
+            grd.addColorStop(0, 'rgba(255, 120, 40, 0)');
+            grd.addColorStop(1, 'rgba(255, 120, 40, 0.35)');
+            ctx.fillStyle = grd;
+            ctx.fillRect(x, floorY - 40, width, 40);
+        }
+
+        // Golden beer pool at the bottom of a beer pit — liquid body plus a white foam head.
+        function drawBeerPitContents(x, width, depth) {
+            const floorY = groundY + depth;
+
+            // Beer body — golden, slightly darker near the bottom
+            ctx.fillStyle = '#ffd84a';
+            ctx.fillRect(x + 2, floorY - 18, width - 4, 18);
+            ctx.fillStyle = '#e8a820';
+            ctx.fillRect(x + 2, floorY - 6,  width - 4, 6);
+
+            // Foam head — creamy white strip with bubble texture
+            ctx.fillStyle = '#fff8e8';
+            ctx.fillRect(x + 2, floorY - 22, width - 4, 4);
+            ctx.fillStyle = '#fffcf0';
+            const seed = Math.floor(width / 7);
+            for (let i = 0; i < width - 4; i += 4) {
+                const r = ((i * 7 + seed) % 3) + 1;
+                ctx.fillRect(x + 2 + i, floorY - 24 - r, 2, r);
+            }
+
+            // Warm amber glow radiating up into the pit
+            const glow = ctx.createLinearGradient(0, floorY - 50, 0, floorY - 22);
+            glow.addColorStop(0, 'rgba(255, 200, 60, 0)');
+            glow.addColorStop(1, 'rgba(255, 200, 60, 0.3)');
+            ctx.fillStyle = glow;
+            ctx.fillRect(x, floorY - 50, width, 28);
+        }
+
+        // Bright toxic-green sludge pool with floating waste — unmistakably "sewage".
+        function drawSewagePitContents(x, width, depth) {
+            const floorY = groundY + depth;
+
+            // Sludge body — vivid green so it reads as a toxic pool, not just dirty water.
+            ctx.fillStyle = '#2e7a1c';
+            ctx.fillRect(x + 2, floorY - 12, width - 4, 12);
+            ctx.fillStyle = '#56c030';   // lighter near the surface for pool depth
+            ctx.fillRect(x + 2, floorY - 16, width - 4, 4);
+
+            // Surface scum — ragged bright-green crust on top
+            ctx.fillStyle = '#9fe24a';
+            const seed = Math.floor(width / 7);
+            for (let i = 0; i < width - 4; i += 3) {
+                const h = 1 + ((i * 7 + seed) % 3);
+                ctx.fillRect(x + 2 + i, floorY - 16 - h, 2, h);
+            }
+            // Thin yellow highlight line along the very top
+            ctx.fillStyle = '#d0f070';
+            ctx.fillRect(x + 2, floorY - 17, width - 4, 1);
+
+            // Toxic glow above the pool — radiates upward through the pit
+            const glow = ctx.createLinearGradient(0, floorY - 40, 0, floorY - 16);
+            glow.addColorStop(0, 'rgba(80, 220, 60, 0)');
+            glow.addColorStop(1, 'rgba(80, 220, 60, 0.3)');
+            ctx.fillStyle = glow;
+            ctx.fillRect(x, floorY - 40, width, 24);
+
         }
 
         // Draw platform
@@ -1102,8 +1488,8 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillRect(x + 2, y + 7, 12, 18);
 
             const beerGradient = ctx.createLinearGradient(x, y + 12, x, y + 25);
-            beerGradient.addColorStop(0, '#5a5a5a');
-            beerGradient.addColorStop(1, '#4a4a4a');
+            beerGradient.addColorStop(0, '#ffd84a');   // lighter golden top
+            beerGradient.addColorStop(1, '#c88a10');   // deeper amber bottom
             ctx.fillStyle = beerGradient;
             ctx.fillRect(x + 3, y + 14, 10, 11);
 
@@ -1148,35 +1534,58 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillRect(x + 10, y + 21, 1, 1);
         }
 
-        // Draw ground
+        // Draw ground as a polygon whose top edge follows the rolling terrain.
         function drawGround() {
+            const step = 4;
+
+            // Main dirt fill — polygon from canvas bottom up along the terrain curve.
             ctx.fillStyle = '#d0d0d0';
-            ctx.fillRect(0, groundY, canvas.width, canvas.height - groundY);
+            ctx.beginPath();
+            ctx.moveTo(0, canvas.height);
+            for (let x = 0; x <= canvas.width; x += step) {
+                ctx.lineTo(x, getGroundY(x));
+            }
+            ctx.lineTo(canvas.width, canvas.height);
+            ctx.closePath();
+            ctx.fill();
 
-            ctx.fillStyle = '#e0e0e0';
-            ctx.fillRect(0, groundY, canvas.width, 8);
+            // Lighter surface strip along the terrain top (sample along the curve).
+            ctx.strokeStyle = '#e0e0e0';
+            ctx.lineWidth = 6;
+            ctx.beginPath();
+            for (let x = 0; x <= canvas.width; x += step) {
+                const yy = getGroundY(x) + 3; // centered on the stroke so it sits below the surface
+                if (x === 0) ctx.moveTo(x, yy);
+                else         ctx.lineTo(x, yy);
+            }
+            ctx.stroke();
 
+            // Vertical road-texture hatching, starting at the terrain surface.
             ctx.strokeStyle = '#b8b8b8';
             ctx.lineWidth = 1;
+            const hatchOffset = (frameCount * gameSpeed * 0.5) % 40;
             for (let i = 0; i < canvas.width; i += 40) {
-                const offset = (frameCount * gameSpeed * 0.5) % 40;
+                const x = i - hatchOffset;
                 ctx.beginPath();
-                ctx.moveTo(i - offset, groundY);
-                ctx.lineTo(i - offset, canvas.height);
+                ctx.moveTo(x, getGroundY(x));
+                ctx.lineTo(x, canvas.height);
                 ctx.stroke();
             }
 
+            // Grass blades sprout from the terrain surface.
+            ctx.strokeStyle = '#a0a0a0';
+            ctx.lineWidth = 1;
             grass.forEach(g => {
-                ctx.strokeStyle = '#a0a0a0';
-                ctx.lineWidth = 1;
+                const gy = getGroundY(g.x);
                 for (let i = 0; i < g.blades; i++) {
                     ctx.beginPath();
-                    ctx.moveTo(g.x + i * 2, groundY);
-                    ctx.lineTo(g.x + i * 2 - 1, groundY - 4);
+                    ctx.moveTo(g.x + i * 2, gy);
+                    ctx.lineTo(g.x + i * 2 - 1, gy - 4);
                     ctx.stroke();
                 }
             });
 
+            // Pebbles below the baseline (always beneath the terrain, in the dirt).
             ctx.fillStyle = '#a8a8a8';
             for (let i = 0; i < canvas.width; i += 80) {
                 const x = i - (frameCount * gameSpeed) % 80;
@@ -1185,8 +1594,17 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             }
         }
 
-        // Draw DNF logo
+        // Draw DNF logo for the in-game HUD — uses the black-letters variant and falls
+        // back to text. (x, y) is the text-baseline anchor; `size` is the logo height.
         function drawDNFLogo(x, y, size) {
+            if (hudLogoLoaded && hudLogoSource) {
+                const srcW = hudLogoSource.width || hudLogoSource.naturalWidth;
+                const srcH = hudLogoSource.height || hudLogoSource.naturalHeight;
+                const drawH = size;
+                const drawW = srcW * (drawH / srcH);
+                ctx.drawImage(hudLogoSource, x, y - drawH, drawW, drawH);
+                return;
+            }
             ctx.fillStyle = '#000';
             ctx.font = `bold ${size}px Courier New`;
             ctx.fillText('DNF', x, y);
@@ -1209,9 +1627,17 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 };
             })();
 
-            drawDNFLogo(canvas.width - 80, 25, 16);
+            // HUD logo — sized larger so the real DNF mark reads clearly in the corner.
+            const hudLogoH = 44;
+            const srcW = hudLogoSource ? (hudLogoSource.width || hudLogoSource.naturalWidth) : 0;
+            const srcH = hudLogoSource ? (hudLogoSource.height || hudLogoSource.naturalHeight) : 0;
+            const hudLogoW = hudLogoLoaded && srcW > 0
+                ? srcW * (hudLogoH / srcH)
+                : hudLogoH * 2;
+            drawDNFLogo(canvas.width - hudLogoW - 12, hudLogoH + 6, hudLogoH);
 
-            ctx.fillStyle = '#000';
+            // Contrast-aware HUD text: white at dusk/night, black during daylight tones.
+            ctx.fillStyle = isDarkTone() ? '#f5f5f5' : '#000';
             ctx.font = '16px Courier New';
             ctx.fillText(`${metrics.distance} km`, 20, 25);
             ctx.fillText(`${metrics.speed} km/h`, 20, 44);
@@ -1349,6 +1775,9 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.textAlign = 'center';
             ctx.fillText('run to die,', canvas.width / 2, canvas.height / 2 - 10);
             ctx.fillText('drink to be alive!', canvas.width / 2, canvas.height / 2 + 35);
+
+            ctx.font = 'bold 16px Courier New';
+            ctx.fillText('press any key / tap to start', canvas.width / 2, canvas.height / 2 + 90);
             ctx.textAlign = 'left';
         }
 
@@ -1386,18 +1815,43 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             ctx.fillText(`Best: ${bestMinutes}:${bestSeconds.toString().padStart(2, '0')}`, canvas.width / 2, canvas.height / 2 + 80);
 
             ctx.font = '16px Courier New';
-            ctx.fillText('SPACE/TAP to Restart', canvas.width / 2, canvas.height / 2 + 115);
+            const restartHint = gameOverConfirm === 0
+                ? 'SPACE/TAP to Restart'
+                : 'Press again to confirm';
+            ctx.fillText(restartHint, canvas.width / 2, canvas.height / 2 + 115);
 
             ctx.textAlign = 'left';
         }
 
+        // Minimum horizontal gap (px) between the right edge of the last pit and a new pit.
+        // Prevents clusters that are impossible to double-jump across.
+        const PIT_MIN_SPACING = 220;
+
         // Create obstacle
         function createObstacle() {
-            const type = Math.random() < 0.5 ? OBSTACLE_TYPES.HEDGEHOG : OBSTACLE_TYPES.ABYSS;
+            let type = Math.random() < 0.5 ? OBSTACLE_TYPES.HEDGEHOG : OBSTACLE_TYPES.ABYSS;
+
+            // If we rolled a pit, make sure the previous pit is far enough back.
+            // Otherwise convert this spawn into a hedgehog so the player gets a breather.
+            if (type === OBSTACLE_TYPES.ABYSS) {
+                let rightmostPitEdge = -Infinity;
+                for (const obs of obstacles) {
+                    if (obs.type === OBSTACLE_TYPES.ABYSS) {
+                        rightmostPitEdge = Math.max(rightmostPitEdge, obs.x + obs.width);
+                    }
+                }
+                if (canvas.width - rightmostPitEdge < PIT_MIN_SPACING) {
+                    type = OBSTACLE_TYPES.HEDGEHOG;
+                }
+            }
 
             if (type === OBSTACLE_TYPES.HEDGEHOG) {
+                // Choose visual based on current brightness: toads at dusk/night so they
+                // actually read against the dark sky, hedgehogs the rest of the time.
+                const critter = isDarkTone() ? 'toad' : 'hedgehog';
                 obstacles.push({
                     type: OBSTACLE_TYPES.HEDGEHOG,
+                    critter,
                     x: canvas.width,
                     y: groundY - 22,
                     width: 31,
@@ -1419,36 +1873,43 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                     depth = 50 + Math.random() * 15;
                 } else if (rand < 0.20) {
                     // Very narrow - easy single jump, moderate depth
-                    width = 55;
+                    width = 41;
                     depth = 60 + Math.random() * 25;
                 } else if (rand < 0.32) {
                     // Narrow - single jump, varied depth
-                    width = 75;
+                    width = 56;
                     depth = 70 + Math.random() * 40;
                 } else if (rand < 0.45) {
                     // Medium-small - requires timing, deeper
-                    width = 95;
+                    width = 71;
                     depth = 80 + Math.random() * 50;
                 } else if (rand < 0.58) {
                     // Medium - double jump recommended, deep
-                    width = 115;
+                    width = 86;
                     depth = 90 + Math.random() * 60;
                 } else if (rand < 0.71) {
                     // Medium-large - requires double jump, very deep
-                    width = 135;
+                    width = 101;
                     depth = 100 + Math.random() * 70;
                 } else if (rand < 0.85) {
                     // Large - requires precise double jump (no platform), bottomless look
-                    width = 155;
+                    width = 116;
                     depth = 120 + Math.random() * 80;
                 } else {
                     // Very large - REQUIRES platform, extremely deep
-                    width = 180 + Math.random() * 40;
+                    width = 135 + Math.random() * 30;
                     depth = 140 + Math.random() * 100;
                 }
 
+                // Pit variants: 40% fire, 40% sewage, 20% beer (harmless but flips the screen).
+                const variantRoll = Math.random();
+                const variant = variantRoll < 0.4 ? 'fire'
+                              : variantRoll < 0.8 ? 'sewage'
+                              : 'beer';
+
                 obstacles.push({
                     type: OBSTACLE_TYPES.ABYSS,
+                    variant,
                     x: canvas.width,
                     y: groundY,
                     width: width,
@@ -1493,12 +1954,15 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                    rect1.y + rect1.height > rect2.y;
         }
 
-        // Take damage
+        // Take damage — no-ops while invulnerable (i-frames after the last hit).
         function takeDamage() {
+            if (invulnerableFrames > 0) return;
             lives--;
             damageFlash = 30;
+            invulnerableFrames = INVULN_DURATION;
             if (lives <= 0) {
                 gameState = GAME_STATE.GAME_OVER;
+                gameOverConfirm = 0;
                 // Update best time
                 if (score > bestTime) {
                     bestTime = score;
@@ -1511,10 +1975,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
         // Update game
         function update() {
             if (gameState === GAME_STATE.INTRO) {
-                introTimer++;
-                if (introTimer >= INTRO_DURATION) {
-                    gameState = GAME_STATE.PLAYING;
-                }
+                // Wait for user input to start playing.
                 return;
             }
 
@@ -1525,6 +1986,8 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             runAnimation++;
 
             if (damageFlash > 0) damageFlash--;
+            if (invulnerableFrames > 0) invulnerableFrames--;
+            if (flipScreenFrames > 0) flipScreenFrames--;
             if (achievementTimer > 0) achievementTimer--;
 
             // Speed ramp — small increase every 1.5 seconds.
@@ -1548,33 +2011,64 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
 
             // Update metrics during gameplay only
             calculateMetrics();
+            updateEnvironment();
             checkAchievements();
 
             updateBackground();
 
+            // Scroll the terrain pattern under the player each frame.
+            terrainScroll += gameSpeed;
+
+            // Spawn a huge hill roughly once per kilometre of distance travelled.
+            if (distanceMeters / 1000 >= nextBigHillKm) {
+                bigHills.push({
+                    // Place the peak just past the right edge so it rolls into view.
+                    worldX: terrainScroll + canvas.width + BIG_HILL_WIDTH / 2,
+                    width:  BIG_HILL_WIDTH,
+                    height: BIG_HILL_HEIGHT,
+                });
+                nextBigHillKm += 0.1;
+            }
+            // Drop hills that have scrolled well past the left edge.
+            bigHills = bigHills.filter(h => h.worldX + h.width / 2 > terrainScroll - 100);
+
             player.velocityY += gravity;
             player.y += player.velocityY;
 
-            if (player.y >= groundY - player.height) {
-                player.y = groundY - player.height;
+            const playerCenterX = player.x + player.width / 2;
+
+            // Pit detection — "over" means the runner's center is inside the pit horizontally.
+            let overAbyss = false;
+            let overAbyssVariant = null;
+            let onPlatform = false;
+            for (let i = 0; i < obstacles.length; i++) {
+                if (obstacles[i].type === OBSTACLE_TYPES.ABYSS) {
+                    const abyss = obstacles[i];
+                    if (playerCenterX > abyss.x &&
+                        playerCenterX < abyss.x + abyss.width) {
+                        overAbyss = true;
+                        overAbyssVariant = abyss.variant;
+                        break;
+                    }
+                }
+            }
+
+            // Ground level under the runner. Over a pit there is no ground to catch them,
+            // so we skip the terrain snap entirely and let gravity pull them past the baseline.
+            const groundHere = getGroundY(playerCenterX);
+            if (!overAbyss && player.y >= groundHere - player.height) {
+                player.y = groundHere - player.height;
                 player.velocityY = 0;
                 player.jumping = false;
                 player.onPlatform = false;
                 player.doubleJumpAvailable = true;
             }
 
-            let overAbyss = false;
-            let onPlatform = false;
-
-            for (let i = 0; i < obstacles.length; i++) {
-                if (obstacles[i].type === OBSTACLE_TYPES.ABYSS) {
-                    const abyss = obstacles[i];
-                    if (player.x + player.width > abyss.x &&
-                        player.x < abyss.x + abyss.width) {
-                        overAbyss = true;
-                        break;
-                    }
-                }
+            // Smooth hill-following: while grounded on real terrain, re-snap each frame so
+            // descending slopes don't briefly leave the runner floating.
+            if (!overAbyss && !player.jumping && !player.onPlatform) {
+                player.y = groundHere - player.height;
+                player.velocityY = 0;
             }
 
             for (let i = platforms.length - 1; i >= 0; i--) {
@@ -1596,7 +2090,12 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             }
 
             if (overAbyss && !onPlatform && player.y + player.height >= groundY) {
-                takeDamage();
+                if (overAbyssVariant === 'beer') {
+                    // Beer pit: no damage, just flip the world upside-down for 3 seconds.
+                    flipScreenFrames = FLIP_DURATION;
+                } else {
+                    takeDamage();
+                }
                 player.y = groundY - player.height - 50;
                 player.velocityY = 0;
             }
@@ -1605,7 +2104,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 createObstacle();
             }
 
-            if (frameCount % 300 === 0 && Math.random() > 0.3) {
+            if (frameCount % 600 === 0 && Math.random() > 0.3) {
                 createCollectible('beer');
             }
             // Red cross spawner — speed-based. First one at 15 km/h, then every +1 km/h.
@@ -1620,13 +2119,17 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 // Move obstacle left (scrolling)
                 obstacles[i].x -= gameSpeed;
 
-                // Hedgehogs sway side-to-side on top of the scroll
+                // Hedgehogs sway side-to-side; toads sit perfectly still. Both get
+                // their Y re-anchored to the terrain surface under them each frame.
                 if (obstacles[i].type === OBSTACLE_TYPES.HEDGEHOG) {
-                    obstacles[i].offsetX += obstacles[i].moveDirection * obstacles[i].moveSpeed;
-                    if (Math.abs(obstacles[i].offsetX) > obstacles[i].moveRange) {
-                        obstacles[i].moveDirection *= -1;
+                    if (obstacles[i].critter === 'hedgehog') {
+                        obstacles[i].offsetX += obstacles[i].moveDirection * obstacles[i].moveSpeed;
+                        if (Math.abs(obstacles[i].offsetX) > obstacles[i].moveRange) {
+                            obstacles[i].moveDirection *= -1;
+                        }
+                        obstacles[i].x += obstacles[i].moveDirection * obstacles[i].moveSpeed;
                     }
-                    obstacles[i].x += obstacles[i].moveDirection * obstacles[i].moveSpeed;
+                    obstacles[i].y = getGroundY(obstacles[i].x + obstacles[i].width / 2) - obstacles[i].height;
                 }
 
                 if (obstacles[i].x + obstacles[i].width < 0) {
@@ -1636,7 +2139,10 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
 
                 if (obstacles[i].type === OBSTACLE_TYPES.HEDGEHOG) {
                     if (checkCollision(player, obstacles[i])) {
-                        takeDamage();
+                        // Red-cross slowdown grants temporary invulnerability to hedgehogs.
+                        if (slowFramesLeft === 0) {
+                            takeDamage();
+                        }
                         obstacles.splice(i, 1);
                     }
                 }
@@ -1686,6 +2192,14 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
         function draw() {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+            // Beer pit effect — flip the entire screen vertically for 3 seconds.
+            const flipped = flipScreenFrames > 0;
+            if (flipped) {
+                ctx.save();
+                ctx.translate(0, canvas.height);
+                ctx.scale(1, -1);
+            }
+
             if (gameState === GAME_STATE.START) {
                 drawStartScreen();
             } else if (gameState === GAME_STATE.INTRO) {
@@ -1696,7 +2210,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
 
                 obstacles.forEach(obs => {
                     if (obs.type === OBSTACLE_TYPES.HEDGEHOG) {
-                        drawHedgehog(obs.x, obs.y);
+                        (obs.critter === 'toad' ? drawToad : drawHedgehog)(obs.x, obs.y);
                     } else {
                         drawAbyss(obs);
                     }
@@ -1720,7 +2234,7 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 drawGround();
                 obstacles.forEach(obs => {
                     if (obs.type === OBSTACLE_TYPES.HEDGEHOG) {
-                        drawHedgehog(obs.x, obs.y);
+                        (obs.critter === 'toad' ? drawToad : drawHedgehog)(obs.x, obs.y);
                     } else {
                         drawAbyss(obs);
                     }
@@ -1737,6 +2251,10 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 drawPlayer();
                 drawUI();
                 drawGameOverScreen();
+            }
+
+            if (flipped) {
+                ctx.restore();
             }
         }
 
@@ -1766,9 +2284,11 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             slowFramesLeft = 0;
             nextCrossSpeedKmH = 10;
             score = 0;
-            lives = 1;
+            lives = 3;
             frameCount = 0;
             damageFlash = 0;
+            invulnerableFrames = 0;
+            flipScreenFrames = 0;
             runAnimation = 0;
             distanceMeters = 0;
             sessionBeersCollected = 0;
@@ -1778,7 +2298,12 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
             obstacles = [];
             platforms = [];
             collectibles = [];
-            player.y = groundY - player.height;
+            terrainScroll = 0;
+            bigHills = [];
+            nextBigHillKm = 0.1;
+            currentEnv = 'wild';
+            envSegmentEnd = 200 + Math.random() * 300;
+            player.y = getGroundY(player.x + player.width / 2) - player.height;
             player.velocityY = 0;
             player.jumping = false;
             player.onPlatform = false;
@@ -1789,6 +2314,13 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
 
         // Keyboard controls
         document.addEventListener('keydown', (e) => {
+            // From the intro splash, any key advances into gameplay.
+            if (gameState === GAME_STATE.INTRO) {
+                e.preventDefault();
+                gameState = GAME_STATE.PLAYING;
+                return;
+            }
+
             if (e.code === 'Space') {
                 e.preventDefault();
 
@@ -1801,9 +2333,12 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                         jump();
                     }
                 } else if (gameState === GAME_STATE.GAME_OVER) {
-                    resetGame();
-                    introTimer = 0;
-                    gameState = GAME_STATE.INTRO;
+                    gameOverConfirm++;
+                    if (gameOverConfirm >= 2) {
+                        resetGame();
+                        introTimer = 0;
+                        gameState = GAME_STATE.INTRO;
+                    }
                 }
             }
         });
@@ -1817,14 +2352,19 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 resetGame();
                 introTimer = 0;
                 gameState = GAME_STATE.INTRO;
+            } else if (gameState === GAME_STATE.INTRO) {
+                gameState = GAME_STATE.PLAYING;
             } else if (gameState === GAME_STATE.PLAYING) {
                 if (damageFlash === 0) {
                     jump();
                 }
             } else if (gameState === GAME_STATE.GAME_OVER) {
-                resetGame();
-                introTimer = 0;
-                gameState = GAME_STATE.INTRO;
+                gameOverConfirm++;
+                if (gameOverConfirm >= 2) {
+                    resetGame();
+                    introTimer = 0;
+                    gameState = GAME_STATE.INTRO;
+                }
             }
         }, { passive: false });
 
@@ -1836,14 +2376,19 @@ Note: HTML files cannot run directly from Telegram - they must be opened in a we
                 resetGame();
                 introTimer = 0;
                 gameState = GAME_STATE.INTRO;
+            } else if (gameState === GAME_STATE.INTRO) {
+                gameState = GAME_STATE.PLAYING;
             } else if (gameState === GAME_STATE.PLAYING) {
                 if (damageFlash === 0) {
                     jump();
                 }
             } else if (gameState === GAME_STATE.GAME_OVER) {
-                resetGame();
-                introTimer = 0;
-                gameState = GAME_STATE.INTRO;
+                gameOverConfirm++;
+                if (gameOverConfirm >= 2) {
+                    resetGame();
+                    introTimer = 0;
+                    gameState = GAME_STATE.INTRO;
+                }
             }
         });
 
